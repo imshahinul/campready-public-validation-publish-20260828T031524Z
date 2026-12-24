@@ -11,13 +11,24 @@ import fcntl
 import json
 import os
 import re
+import sys
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 
-EVIDENCE_ROOT = Path("/Users/smshahinulislam/Desktop/campReady/audit/phase5_5_pilot")
+from pilot import lifecycle_guard
+from pilot.lifecycle_guard import (EVIDENCE_ROOT, INTAKES, OBSERVATIONS, is_production_root,
+                                   ledger_target, lifecycle_lock, lifecycle_lock_path)
+
+# The frozen pilot modules historically import the flat name. Support that
+# import when first reached through a standalone AnnotationStore as well.
+if __name__ == "pilot.pilot_store":
+    sys.modules.setdefault("pilot_store", sys.modules[__name__])
+
+_TEST_CLOCKS: dict[tuple[Path, str], Callable[[], datetime]] = {}
 LIVE_CLASSES = (
     "state", "observations", "secondary_reviews", "adjudications",
     "corrections", "maintenance", "metrics", "stop_events",
@@ -66,6 +77,7 @@ class AppendOnlyJsonl:
         self.identity_field = identity_field
         self.validator = validator
         self.before_append = before_append
+        self._test_guard_bypass = False
 
     def _read_unlocked(self) -> list[dict[str, Any]]:
         if not self.path.exists():
@@ -99,15 +111,28 @@ class AppendOnlyJsonl:
     def append(self, record: Mapping[str, Any]) -> dict[str, Any]:
         candidate = copy.deepcopy(dict(record))
         self.validator(candidate)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.lock_path.open("a+b") as lock:
+        _, intake_root = ledger_target(self.path, INTAKES)
+        if intake_root is not None:
+            raise ValueError("USE_INTAKE_ACCEPT")
+        path, root = ledger_target(self.path, OBSERVATIONS)
+        root = root or getattr(self, "_pilot_root", None)
+        if root is not None and self._test_guard_bypass and not is_production_root(root):
+            root = None
+        if root is not None and self.path != path:
+            raise ValueError("USE_CANONICAL_OBSERVATION_PATH")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with (lifecycle_lock(root) if root is not None else nullcontext()), self.lock_path.open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if root is not None:
+                require_valid_active_start(root, allow_test_root=True)
             if self.before_append is not None:
                 self.before_append()
             records = self._read_unlocked()
             if any(row[self.identity_field] == candidate[self.identity_field] for row in records):
                 raise ValueError("DUPLICATE_ID_REJECTED")
             payload = canonical_bytes(candidate) + b"\n"
+            if root is not None:
+                require_collection_eligible_locked(root)
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 if os.write(fd, payload) != len(payload):
@@ -125,7 +150,9 @@ class AppendOnlyJsonl:
 
 def validate_evidence_root(root: str | Path, *, allow_test_root: bool = False) -> Path:
     resolved = Path(root).resolve()
-    if not allow_test_root and resolved != EVIDENCE_ROOT.resolve():
+    if is_production_root(resolved):
+        return lifecycle_guard.EVIDENCE_ROOT.resolve()
+    if not allow_test_root:
         raise ValueError("UNAUTHORIZED_EVIDENCE_ROOT")
     return resolved
 
@@ -222,7 +249,7 @@ def _active_state_matches(state: Mapping[str, Any], record: Mapping[str, Any]) -
 def _start_paths(root: Path) -> tuple[Path, Path, Path, Path]:
     state_dir = root / "state"
     return (state_dir / "pilot_state.json", state_dir / "start_events.jsonl",
-            state_dir / "start_transaction.json", state_dir / "pilot_start.lock")
+            state_dir / "start_transaction.json", lifecycle_lock_path(root))
 
 
 def _read_start_records(path: Path) -> list[dict[str, Any]]:
@@ -329,10 +356,7 @@ def _recover_locked(root: Path) -> str:
 
 def recover_start(root: str | Path = EVIDENCE_ROOT, *, allow_test_root: bool = False) -> str:
     resolved = validate_evidence_root(root, allow_test_root=allow_test_root)
-    _, _, _, lock_path = _start_paths(resolved)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with lifecycle_lock(resolved):
         return _recover_locked(resolved)
 
 
@@ -346,14 +370,12 @@ def start_pilot(root: str | Path = EVIDENCE_ROOT, *, owner_authorized: bool,
         raise ValueError("EXPLICIT_OWNER_AUTHORIZATION_REQUIRED")
     if not _digest(verified_role_binding_digest):
         raise ValueError("START_DIGEST_INVALID")
-    if clock is not None and not allow_test_root:
+    if clock is not None and (not allow_test_root or is_production_root(resolved)):
         raise ValueError("TEST_CLOCK_FORBIDDEN")
-    if _failure_point is not None and not allow_test_root:
+    if _failure_point is not None and (not allow_test_root or is_production_root(resolved)):
         raise ValueError("TEST_FAILURE_INJECTION_FORBIDDEN")
-    state_path, events_path, marker_path, lock_path = _start_paths(resolved)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    state_path, events_path, marker_path, _ = _start_paths(resolved)
+    with lifecycle_lock(resolved):
         recovered = _recover_locked(resolved)
         if recovered != "VALID_NOT_STARTED":
             raise ValueError("PILOT_ALREADY_STARTED" if recovered == "VALID_ACTIVE_START" else "START_STATE_INVALID")
@@ -376,6 +398,8 @@ def start_pilot(root: str | Path = EVIDENCE_ROOT, *, owner_authorized: bool,
         marker = {"schema_version":"campready.phase5.pilot_start_transaction.v1", "status":"PREPARED",
                   "start_transaction_id":transaction_id, "record":record}
         _atomic_json(marker_path, marker)
+        if clock is not None:
+            _TEST_CLOCKS[resolved, transaction_id] = clock
         if _failure_point == "after_prepare": raise RuntimeError("SIMULATED_INTERRUPTION")
         active = {
             "schema_version":"campready.phase5.pilot_state.v1", "state":"ACTIVE", "pilot_started_at":timestamp,
@@ -441,17 +465,26 @@ class IntakeStore(AppendOnlyJsonl):
                  bypass_start_guard: bool = False):
         resolved = validate_evidence_root(root, allow_test_root=allow_test_root)
         super().__init__(resolved / "observations" / "intake.jsonl", "intake_id", validate_intake)
-        self._start_guard = None if (allow_test_root and bypass_start_guard) else lambda: require_valid_active_start(resolved, allow_test_root=allow_test_root)
+        self.root = resolved
+        self._test_guard_bypass = allow_test_root and bypass_start_guard and not is_production_root(resolved)
+
+    def append(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        raise ValueError("USE_INTAKE_ACCEPT")
 
     def accept(self, unsequenced: Mapping[str, Any]) -> dict[str, Any]:
         allowed = INTAKE_FIELDS - {"intake_sequence", "control_sample_selected"}
         if set(unsequenced) != allowed:
             raise ValueError("INTAKE_SCHEMA_INVALID")
         candidate = copy.deepcopy(dict(unsequenced))
+        target, identified_root = ledger_target(self.path, INTAKES)
+        if identified_root is not None and (identified_root != self.root or target != self.path):
+            raise ValueError("USE_CANONICAL_INTAKE_PATH")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.lock_path.open("a+b") as lock:
+        guarded = not self._test_guard_bypass or is_production_root(self.root)
+        with (lifecycle_lock(self.root) if guarded else nullcontext()), self.lock_path.open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if self._start_guard is not None: self._start_guard()
+            if guarded:
+                require_valid_active_start(self.root, allow_test_root=True)
             records = self._read_unlocked()
             sequence = len(records) + 1
             candidate["intake_sequence"] = sequence
@@ -460,6 +493,8 @@ class IntakeStore(AppendOnlyJsonl):
             if any(row["intake_id"] == candidate["intake_id"] or row["observation_id"] == candidate["observation_id"] for row in records):
                 raise ValueError("DUPLICATE_ID_REJECTED")
             payload = canonical_bytes(candidate) + b"\n"
+            if guarded:
+                require_collection_eligible_locked(self.root)
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 if os.write(fd, payload) != len(payload):
@@ -582,11 +617,39 @@ class PilotStores:
     def __init__(self, root: str | Path = EVIDENCE_ROOT, *, allow_test_root: bool = False,
                  bypass_start_guard: bool = False):
         resolved = validate_evidence_root(root, allow_test_root=allow_test_root)
-        guard = None if (allow_test_root and bypass_start_guard) else lambda: require_valid_active_start(resolved, allow_test_root=allow_test_root)
-        self.observations = AppendOnlyJsonl(resolved / "observations" / "observations.jsonl", "observation_id", validate_observation, guard)
+        self.observations = AppendOnlyJsonl(resolved / "observations" / OBSERVATIONS, "observation_id", validate_observation)
+        self.observations._pilot_root = resolved
+        self.observations._test_guard_bypass = allow_test_root and bypass_start_guard and not is_production_root(resolved)
         self.secondary_reviews = AppendOnlyJsonl(resolved / "secondary_reviews" / "secondary_reviews.jsonl", "secondary_review_id", _validate_secondary)
         self.adjudications = AppendOnlyJsonl(resolved / "adjudications" / "adjudications.jsonl", "adjudication_id", _validate_adjudication)
         self.corrections = AppendOnlyJsonl(resolved / "corrections" / "corrections.jsonl", "correction_id", _validate_correction)
+
+
+def observation_safety_events(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Project persisted observation fields onto the frozen evaluator's event names."""
+    return [dict(row, error_classes=row["comprehension_error_classes"],
+                 material_protocol_or_observation_corruption=(
+                     row["protocol_integrity_status"] == "MATERIALLY_CORRUPTED"))
+            for row in observations]
+
+
+def require_collection_eligible_locked(root: Path) -> None:
+    """Use the frozen window/STOP/HOLD evaluator under the lifecycle lock."""
+    from pilot.pilot_control import evaluate_window
+
+    require_valid_active_start(root, allow_test_root=True)
+    state = _read_json(root / "state" / "pilot_state.json")
+    # No ledger lock here: every supported observation writer takes the
+    # lifecycle lock first, including the caller if it is appending an observation.
+    observations = AppendOnlyJsonl(root / "observations" / OBSERVATIONS,
+                                   "observation_id", validate_observation)._read_unlocked()
+    clock = None if is_production_root(root) else _TEST_CLOCKS.get((root, state["start_transaction_id"]))
+    now = clock() if clock is not None else datetime.now(timezone.utc)
+    result = evaluate_window(len(observations), state["pilot_started_at"], now.isoformat(),
+                             observation_safety_events(observations))
+    if result["result"] != "CONTINUE":
+        reason = result.get("reason", result["result"])
+        raise ValueError(f"PILOT_COLLECTION_NOT_ELIGIBLE:{reason}")
 
 
 def live_counts(root: str | Path = EVIDENCE_ROOT, *, allow_test_root: bool = False) -> dict[str, int]:

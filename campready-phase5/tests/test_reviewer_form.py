@@ -289,6 +289,11 @@ class ReviewerFormTests(unittest.TestCase):
             "campready-phase5/pilot/pilot_metrics.py",
             "campready-phase5/pilot/pilot_state.schema.json",
             "campready-phase5/pilot/pilot_store.py",
+            # Phase 5-5K-R2 lifecycle write boundary and isolated tests.
+            "campready-phase5/annotation_store.py",
+            "campready-phase5/pilot/lifecycle_guard.py",
+            "campready-phase5/pilot/pilot_operator.py",
+            "campready-phase5/tests/test_phase5_5k_r2_lifecycle_guard.py",
             "campready-phase5/tests/test_phase5_5c_pilot_execution.py",
         }
         self.assertLessEqual(changed, allowed)

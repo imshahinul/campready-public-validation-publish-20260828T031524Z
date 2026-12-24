@@ -8,9 +8,13 @@ import hashlib
 import json
 import os
 import re
+import sys
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+
+from pilot.lifecycle_guard import ANNOTATIONS, ledger_target, lifecycle_lock
 
 SCHEMA_VERSION = "campready.phase5.reviewer_annotation.v1"
 STATUSES = {"NEW", "REVIEWED_VALID", "REVIEWED_NOT_ACTIONABLE", "DATA_QUALITY_HOLD", "NEEDS_FOLLOWUP", "ACKNOWLEDGED"}
@@ -90,12 +94,12 @@ class AnnotationStore:
         self.path = Path(path)
         self.lock_path = self.path.with_name(self.path.name + ".lock")
 
-    def _read_unlocked(self) -> list[dict[str, Any]]:
-        if not self.path.exists():
+    def _read_unlocked(self, path: Path) -> list[dict[str, Any]]:
+        if not path.exists():
             return []
         records: list[dict[str, Any]] = []
         try:
-            with self.path.open("r", encoding="utf-8") as stream:
+            with path.open("r", encoding="utf-8") as stream:
                 for line in stream:
                     if not line.endswith("\n") or not line.strip():
                         raise ValueError("MALFORMED_ANNOTATION_STORE")
@@ -126,10 +130,12 @@ class AnnotationStore:
             history.append(record)
 
     def read_all(self) -> list[dict[str, Any]]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.lock_path.open("a+b") as lock:
+        path, root = ledger_target(self.path, ANNOTATIONS)
+        lock_path = path.with_name(path.name + ".lock") if root is not None else self.lock_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
-            return copy.deepcopy(self._read_unlocked())
+            return copy.deepcopy(self._read_unlocked(path))
 
     def for_item(self, review_item_id: str) -> list[dict[str, Any]]:
         return [r for r in self.read_all() if r["review_item_id"] == review_item_id]
@@ -137,10 +143,12 @@ class AnnotationStore:
     def append(self, annotation: Mapping[str, Any]) -> dict[str, Any]:
         candidate = copy.deepcopy(dict(annotation))
         validate_annotation(candidate)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.lock_path.open("a+b") as lock:
+        path, root = ledger_target(self.path, ANNOTATIONS)
+        lock_path = path.with_name(path.name + ".lock") if root is not None else self.lock_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with (lifecycle_lock(root) if root is not None else nullcontext()), lock_path.open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            records = self._read_unlocked()
+            records = self._read_unlocked(path)
             for existing in records:
                 if existing["idempotency_key"] == candidate["idempotency_key"]:
                     return copy.deepcopy(existing)
@@ -152,7 +160,12 @@ class AnnotationStore:
             if candidate["supersedes_ref"] != expected_ref:
                 raise ValueError("SUPERSEDES_REF_INVALID")
             row = _canonical_bytes(candidate) + b"\n"
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            if root is not None:
+                store = sys.modules.get("pilot_store")
+                if store is None:
+                    from pilot import pilot_store as store
+                store.require_collection_eligible_locked(root)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 written = os.write(fd, row)
                 if written != len(row):
@@ -160,7 +173,7 @@ class AnnotationStore:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            dir_fd = os.open(self.path.parent, os.O_RDONLY)
+            dir_fd = os.open(path.parent, os.O_RDONLY)
             try:
                 os.fsync(dir_fd)
             finally:

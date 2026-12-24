@@ -17,7 +17,7 @@ from annotation_store import AnnotationStore
 from pilot_control import evaluate_stop_hold, evaluate_window
 from pilot_metrics import comprehension_metrics, disagreement_metrics, unknown_none_dq_hold_conflict
 from pilot_store import (EVIDENCE_ROOT, IntakeStore, PilotStores, canonical_bytes,
-                         live_counts, parse_utc, require_valid_active_start,
+                         live_counts, observation_safety_events, parse_utc, require_valid_active_start,
                          validate_active_start, validate_observation)
 from read_model import derive_review_items_for_run, load_phase5_config, validate_review_item_contract
 from workflow import apply_reviewer_action
@@ -241,10 +241,11 @@ class PilotOperator:
         else:
             appended = self.stores.observations.append(observation)
         observations = self.stores.observations.read_all()
+        safety_events = observation_safety_events(observations)
         state = self._require_active()
         return {"result":"OBSERVATION_APPENDED" if not matches else "OBSERVATION_ALREADY_APPENDED",
-                "observation":appended, "stop_hold":evaluate_stop_hold(observations),
-                "window":evaluate_window(len(observations), state["pilot_started_at"], evaluated_at, observations),
+                "observation":appended, "stop_hold":evaluate_stop_hold(safety_events),
+                "window":evaluate_window(len(observations), state["pilot_started_at"], evaluated_at, safety_events),
                 "metrics":{"comprehension":comprehension_metrics(observations),
                            "disagreement":disagreement_metrics(observations)}}
 
@@ -253,15 +254,16 @@ class PilotOperator:
         now = evaluated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         parse_utc(now)
         intakes = self._intakes(); annotations = self.annotations.read_all(); observations = self.stores.observations.read_all()
+        safety_events = observation_safety_events(observations)
         annotation_ids = {row["review_item_id"] for row in annotations}
         observed_ids = {row["observation_id"] for row in observations}
         pending_primary = [row["intake_id"] for row in intakes if row["review_item_id"] not in annotation_ids]
         pending_append = [row["intake_id"] for row in intakes if row["review_item_id"] in annotation_ids and row["observation_id"] not in observed_ids]
         secondary = [row["intake_id"] for row in intakes if row["control_sample_selected"] and row["observation_id"] not in observed_ids]
         return {"pilot_classification":validate_active_start(self.root, allow_test_root=self.allow_test_root),
-                "window_evaluation":evaluate_window(len(observations), state["pilot_started_at"], now, observations),
+                "window_evaluation":evaluate_window(len(observations), state["pilot_started_at"], now, safety_events),
                 "next_intake_sequence":len(intakes)+1, "valid_observation_count":len(observations),
                 "pending_accepted_intake_awaiting_primary_review":pending_primary,
                 "pending_completed_primary_review_awaiting_observation_append":pending_append,
                 "pending_secondary_review_obligations":secondary,
-                "stop_hold_evaluation":evaluate_stop_hold(observations), "live_counts":live_counts(self.root, allow_test_root=self.allow_test_root)}
+                "stop_hold_evaluation":evaluate_stop_hold(safety_events), "live_counts":live_counts(self.root, allow_test_root=self.allow_test_root)}
