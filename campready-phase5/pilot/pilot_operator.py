@@ -21,6 +21,7 @@ from pilot_store import (EVIDENCE_ROOT, IntakeStore, PilotStores, canonical_byte
                          validate_active_start, validate_observation)
 from read_model import derive_review_items_for_run, load_phase5_config, validate_review_item_contract
 from workflow import apply_reviewer_action
+from pilot.terminal_closeout import terminal_status
 
 
 PRIMARY_REVIEWER = "R-AL"
@@ -250,6 +251,9 @@ class PilotOperator:
                            "disagreement":disagreement_metrics(observations)}}
 
     def status(self, *, evaluated_at: str | None = None) -> dict[str, Any]:
+        terminal = terminal_status(self.root, allow_test_root=self.allow_test_root)
+        if terminal is not None:
+            return terminal
         state = self._require_active()
         now = evaluated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         parse_utc(now)

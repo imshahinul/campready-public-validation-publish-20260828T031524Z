@@ -21,12 +21,15 @@ from typing import Any, Callable, Mapping
 
 from pilot import lifecycle_guard
 from pilot.lifecycle_guard import (EVIDENCE_ROOT, INTAKES, OBSERVATIONS, is_production_root,
-                                   ledger_target, lifecycle_lock, lifecycle_lock_path)
+                                   ledger_target, lifecycle_lock, lifecycle_lock_path,
+                                   terminal_artifacts_present, ANCILLARY_LEDGERS)
 
 # The frozen pilot modules historically import the flat name. Support that
 # import when first reached through a standalone AnnotationStore as well.
 if __name__ == "pilot.pilot_store":
     sys.modules.setdefault("pilot_store", sys.modules[__name__])
+elif __name__ == "pilot_store":
+    sys.modules.setdefault("pilot.pilot_store", sys.modules[__name__])
 
 _TEST_CLOCKS: dict[tuple[Path, str], Callable[[], datetime]] = {}
 LIVE_CLASSES = (
@@ -116,14 +119,24 @@ class AppendOnlyJsonl:
             raise ValueError("USE_INTAKE_ACCEPT")
         path, root = ledger_target(self.path, OBSERVATIONS)
         root = root or getattr(self, "_pilot_root", None)
-        if root is not None and self._test_guard_bypass and not is_production_root(root):
-            root = None
+        guarded = root is not None and (not self._test_guard_bypass or is_production_root(root))
+        ancillary_root = None
+        if root is None:
+            for directory in ANCILLARY_LEDGERS:
+                target, ancillary_root = ledger_target(self.path, directory + '.jsonl', directory)
+                if ancillary_root is not None:
+                    if target != self.path:
+                        raise ValueError("USE_CANONICAL_PILOT_LEDGER_PATH")
+                    break
         if root is not None and self.path != path:
             raise ValueError("USE_CANONICAL_OBSERVATION_PATH")
         path.parent.mkdir(parents=True, exist_ok=True)
-        with (lifecycle_lock(root) if root is not None else nullcontext()), self.lock_path.open("a+b") as lock:
+        locked_root = root or ancillary_root
+        with (lifecycle_lock(locked_root) if locked_root is not None else nullcontext()), self.lock_path.open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if root is not None:
+            if locked_root is not None:
+                _require_no_terminal_transition(locked_root)
+            if guarded:
                 require_valid_active_start(root, allow_test_root=True)
             if self.before_append is not None:
                 self.before_append()
@@ -131,7 +144,7 @@ class AppendOnlyJsonl:
             if any(row[self.identity_field] == candidate[self.identity_field] for row in records):
                 raise ValueError("DUPLICATE_ID_REJECTED")
             payload = canonical_bytes(candidate) + b"\n"
-            if root is not None:
+            if guarded:
                 require_collection_eligible_locked(root)
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
@@ -289,6 +302,8 @@ def _marker_record(marker: Mapping[str, Any]) -> dict[str, Any]:
 def validate_active_start(root: str | Path = EVIDENCE_ROOT, *, allow_test_root: bool = False) -> str:
     """Classify persisted start artifacts without changing them."""
     resolved = validate_evidence_root(root, allow_test_root=allow_test_root)
+    if terminal_artifacts_present(resolved):
+        return "INVALID_START_STATE"
     state_path, events_path, marker_path, _ = _start_paths(resolved)
     try:
         state = _read_json(state_path)
@@ -458,6 +473,14 @@ def validate_intake(record: Mapping[str, Any]) -> None:
         raise ValueError("LIVE_CUSTODY_INVALID")
 
 
+def _require_no_terminal_transition(root: Path) -> None:
+    if terminal_artifacts_present(root):
+        raise ValueError("PILOT_TERMINAL_TRANSITION")
+    state = root / 'state' / 'pilot_state.json'
+    if state.exists() and _read_json(state).get('state') == 'CLOSED':
+        raise ValueError("VALID_ACTIVE_START_REQUIRED")
+
+
 class IntakeStore(AppendOnlyJsonl):
     """Assigns the next sequence only after structural validation, under one lock."""
 
@@ -481,8 +504,9 @@ class IntakeStore(AppendOnlyJsonl):
             raise ValueError("USE_CANONICAL_INTAKE_PATH")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         guarded = not self._test_guard_bypass or is_production_root(self.root)
-        with (lifecycle_lock(self.root) if guarded else nullcontext()), self.lock_path.open("a+b") as lock:
+        with lifecycle_lock(self.root), self.lock_path.open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            _require_no_terminal_transition(self.root)
             if guarded:
                 require_valid_active_start(self.root, allow_test_root=True)
             records = self._read_unlocked()
